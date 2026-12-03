@@ -125,6 +125,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "page_size",
                     "max_prefill_tokens",
                     "moe_runner_backend",
+                    "flashinfer_mxfp4_moe_precision",
                     "quantization",
                     "dp_size",
                     "attn_dp_size",
@@ -594,6 +595,51 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             self.assertRaisesRegex(ValueError, "SGLANG_RAGGED_VERIFY_MODE"),
         ):
             page_size(spec="DSPARK")
+
+    def test_gpt_oss_mxfp4_sm90_defaults_to_fp8_activations(self):
+        """GPT-OSS MXFP4 on SM90 resolves the FlashInfer MXFP4 precision to fp8
+        whenever that runner serves it; an explicit precision, another runner,
+        a BF16 checkpoint and Blackwell keep theirs."""
+        from sglang.srt.arg_groups.model_overrides.gpt_oss import _gpt_oss_overrides
+
+        def resolve(sm=90, backend="auto", precision="default", mxfp4=True):
+            quant = {"quant_method": "mxfp4"} if mxfp4 else None
+            hf = SimpleNamespace(quantization_config=quant)
+            args = SimpleNamespace(
+                attention_backend=None,
+                prefill_attention_backend=None,
+                decode_attention_backend=None,
+                dtype="auto",
+                moe_runner_backend=backend,
+                flashinfer_mxfp4_moe_precision=precision,
+                ep_size=1,
+                quantization=None,
+            )
+            with override_platform(
+                is_cuda=True,
+                device_sm=sm,
+                is_sm90=sm == 90,
+                is_sm100=sm == 100,
+                is_sm120=sm == 120,
+                is_xpu=False,
+                is_hip=False,
+                is_musa=False,
+            ):
+                out = _gpt_oss_overrides(args, hf)
+            return (
+                out.get("moe_runner_backend", backend),
+                out.get("flashinfer_mxfp4_moe_precision", precision),
+            )
+
+        self.assertEqual(resolve(), ("flashinfer_mxfp4", "fp8"))
+        self.assertEqual(
+            resolve(backend="flashinfer_mxfp4"), ("flashinfer_mxfp4", "fp8")
+        )
+        self.assertEqual(resolve(precision="bf16"), ("flashinfer_mxfp4", "bf16"))
+        self.assertEqual(resolve(backend="marlin"), ("marlin", "default"))
+        self.assertEqual(resolve(sm=100), ("flashinfer_mxfp4", "default"))
+        self.assertEqual(resolve(sm=120), ("flashinfer_mxfp4", "default"))
+        self.assertEqual(resolve(mxfp4=False)[1], "default")
 
     def _nemotron_h_args(self, *, quantized_layers):
         hf_config = SimpleNamespace(

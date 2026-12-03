@@ -118,4 +118,15 @@ def _gpt_oss_overrides(server_args: Any, hf_config: Any) -> dict:
         ):
             overrides["moe_runner_backend"] = "triton"
             logger.warning("Detected GPT-OSS model, enabling triton MOE kernel.")
+    # SM100 and SM120 already run MXFP8 activations; on SM90 the FP8-activation
+    # CUTLASS path prefills up to 1.7x faster than W4A16 and costs about 0.8
+    # MMLU-Pro points. `--flashinfer-mxfp4-moe-precision bf16` keeps W4A16.
+    if (
+        get_platform().is_sm90
+        and is_mxfp4_quant_format
+        and overrides.get("moe_runner_backend", cfg.moe_runner_backend)
+        == "flashinfer_mxfp4"
+        and cfg.flashinfer_mxfp4_moe_precision == "default"
+    ):
+        overrides["flashinfer_mxfp4_moe_precision"] = "fp8"
     return overrides

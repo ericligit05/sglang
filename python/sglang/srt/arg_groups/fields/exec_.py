@@ -1046,9 +1046,13 @@ class ExecMoe(msgspec.Struct):
     ] = None
     flashinfer_mxfp4_moe_precision: A[
         Literal["default", "bf16", "fp8"],
-        "Choose the computation precision of flashinfer mxfp4 moe. "
-        "On SM90, `fp8` selects the Humming-style MXFP4-weight x FP8-activation "
-        "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18.",
+        Arg(
+            help="Choose the computation precision of flashinfer mxfp4 moe. "
+            "On SM90, `fp8` selects the Humming-style MXFP4-weight x FP8-activation "
+            "path introduced by FlashInfer #3738 and requires FlashInfer >= 0.6.18. "
+            "GPT-OSS on SM90 resolves `default` to `fp8`; pass `bf16` for W4A16.",
+            resolvable=True,
+        ),
     ] = "default"
     deepep_mode: A[
         Literal["auto", "normal", "low_latency"],
