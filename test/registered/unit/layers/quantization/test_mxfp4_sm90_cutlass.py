@@ -495,6 +495,48 @@ def test_humming_padding_preserves_per_expert_residual():
     assert torch.equal(layer.w2_humming_residual_scale, expected_w2_residual * 64.0)
 
 
+@pytest.mark.skipif(
+    not HAS_CORRECTED_HUMMING_API,
+    reason="requires corrected per-expert Humming API from FlashInfer >= 0.6.18",
+)
+def test_humming_repack_peak_memory_is_bounded_per_expert_chunk():
+    """gpt-oss's Humming repack must not expand the whole layer at once. The
+    whole-layer call needed a 17GB temporary on gpt-oss-120b, so that model
+    could not load with W4A8 on one 80GB GPU. Chunking by expert must still
+    produce the whole-layer bytes and per-expert residuals."""
+    num_experts, hidden, inter = 32, 512, 512
+    w13, w2, w13_s, w2_s, w13_b, w2_b = _make_random_mxfp4(num_experts, hidden, inter)
+    layer = _build_mock_layer(
+        num_experts, hidden, inter, w13, w2, w13_s, w2_s, w13_b, w2_b
+    )
+    method = _build_method(num_experts, hidden, inter, layer=layer, use_humming=True)
+
+    def peak_of(operation):
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        start = torch.cuda.memory_allocated()
+        result = operation()
+        torch.cuda.synchronize()
+        return result, torch.cuda.max_memory_allocated() - start
+
+    _, peak = peak_of(lambda: method._process_weights_for_sm90_cutlass(layer))
+    ref_w13 = torch.cat((w13[:, 1::2], w13[:, 0::2]), dim=1).contiguous()
+    ref_w13_s = torch.cat((w13_s[:, 1::2], w13_s[:, 0::2]), dim=1).contiguous()
+    (exp_w13, exp_w13_s, exp_w13_r), whole_w13_peak = peak_of(
+        lambda: preprocess_humming(ref_w13, ref_w13_s)
+    )
+    exp_w2, exp_w2_s, exp_w2_r = preprocess_humming(w2, w2_s)
+
+    assert peak < whole_w13_peak * 0.5, (peak, whole_w13_peak)
+    assert torch.equal(layer.w13_weight, exp_w13)
+    assert torch.equal(layer.w13_weight_scale, exp_w13_s)
+    assert torch.equal(layer.w2_weight, exp_w2)
+    assert torch.equal(layer.w2_weight_scale, exp_w2_s)
+    assert torch.equal(layer.w13_humming_residual_scale, exp_w13_r * 64.0)
+    assert torch.equal(layer.w2_humming_residual_scale, exp_w2_r * 64.0)
+
+
 def _build_prerounded_case(E, hidden_real, hidden_rounded, inter, tail_fill, seed=0):
     """Weights as ``create_weights`` leaves them when FusedMoE pre-rounds hidden.
 

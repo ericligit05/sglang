@@ -1470,15 +1470,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 preprocess_moe_weights_for_sm90_mixed_gemm_humming,
             )
 
-            w13_il, w13_scale_il, w13_residual = (
-                preprocess_moe_weights_for_sm90_mixed_gemm_humming(
-                    w13_padded, w13_scale_padded
-                )
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                _preprocess_humming_in_expert_chunks,
             )
-            w2_il, w2_scale_il, w2_residual = (
-                preprocess_moe_weights_for_sm90_mixed_gemm_humming(
-                    w2_padded, w2_scale_padded
-                )
+
+            # Whole-tensor Humming preprocessing expands every weight to int64,
+            # 17GB for one gpt-oss-120b layer. Each expert is preprocessed on
+            # its own, so chunking by expert gives the same bytes.
+            w13_il, w13_scale_il, w13_residual = _preprocess_humming_in_expert_chunks(
+                w13_padded,
+                w13_scale_padded,
+                preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+            )
+            w2_il, w2_scale_il, w2_residual = _preprocess_humming_in_expert_chunks(
+                w2_padded,
+                w2_scale_padded,
+                preprocess_moe_weights_for_sm90_mixed_gemm_humming,
             )
             # Humming keeps the FP4->FP8 exponent-bias compensation in the
             # epilogue. FlashInfer #4431 consumes these in local expert order.
