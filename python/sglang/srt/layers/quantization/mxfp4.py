@@ -573,12 +573,24 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # architecture-specific CUTLASS post-load processor rebuilds the
             # 128-aligned buffer after the load completes.
             self._padded_intermediate = round_up(intermediate_size_per_partition, 128)
-            self._padded_hidden = round_up(hidden_size, 128)
             # `hidden_size` here may ALREADY be FusedMoE's rounded value (GPT-OSS
             # 2880 -> 3072). Remember the checkpoint's K so the post-load
             # processor can exclude the never-written tail from Humming's
             # per-expert scale range.
             self._unpadded_hidden = getattr(layer, "hidden_size_unpadded", hidden_size)
+            # SM90 pads the checkpoint's K to 128 (GPT-OSS 2880 -> 2944) instead
+            # of the 3072-wide load buffer, saving gpt-oss-120b 2.6GB. The buffer
+            # itself stays 3072 wide: a 2880-wide one leaves a 1.5MB tail in its
+            # allocator segment, where a long-lived bias lands and pins the
+            # segment after the buffer is freed.
+            self._padded_hidden = round_up(
+                (
+                    self._unpadded_hidden
+                    if self._fi_kernel == "cutlass_sm90"
+                    else hidden_size
+                ),
+                128,
+            )
             # create_weights below aligns only to the mxfp4 block: gpt_oss.py
             # shards by whole blocks, so a rank's slice can exceed
             # intermediate_size / tp (736 vs 720 at tp=4). The extra rows have zero
@@ -1310,6 +1322,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )  # hidden (unpadded, *2 because packed 4-bit)
         N_pad = self._padded_intermediate
         K_pad = self._padded_hidden
+        # The load buffer can be wider than K_pad (GPT-OSS: 3072 vs 2944); the
+        # loader never writes the columns past the checkpoint's K.
+        K_un = min(K_un, K_pad)
         # Use the local expert count (matches the existing buffer allocation in
         # create_weights) so the SM90 cutlass path remains correct under
         # Expert Parallelism.
@@ -1444,7 +1459,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             last_real=-(-N_real // sf_block_size),
         )
         w2_bias_padded = torch.zeros(E, K_pad, dtype=bias_dtype, device=device)
-        w2_bias_padded[:, :K_un] = layer.w2_weight_bias.data
+        w2_bias_padded[:, :K_un] = layer.w2_weight_bias.data[:, :K_un]
 
         # ---- Per-expert SwiGLU scalars (read from runner config, fallback to GPT-OSS defaults)
         _sm90_alpha = getattr(layer.moe_runner_config, "gemm1_alpha", None) or 1.702

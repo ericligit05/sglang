@@ -945,6 +945,127 @@ class _MockDispatchOutput:
         )
 
 
+def _build_fused_moe_sm90(E, hidden, inter, weights, use_humming):
+    """A real ``FusedMoE`` on the SM90 flashinfer_mxfp4 path, loaded the way the
+    MXFP4 loader does it (checkpoint tensors into the leading slice)."""
+    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+    from sglang.srt.layers.moe.utils import MoeRunnerBackend
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
+    from sglang.srt.model_loader.loader import DefaultModelLoader
+    from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+    from sglang.test.layer_ut_utils import init_single_process_dist
+
+    init_single_process_dist(master_port=29653)
+    precision = "fp8" if use_humming else "default"
+    with (
+        get_context().override_server_args(
+            model_path="dummy", flashinfer_mxfp4_moe_precision=precision
+        ),
+        get_flags().moe.override(runner_backend=MoeRunnerBackend.FLASHINFER_MXFP4),
+        get_parallel().override(
+            moe_ep_size=1,
+            moe_ep_rank=0,
+            moe_tp_size=1,
+            moe_tp_rank=0,
+            tp_size=1,
+            tp_rank=0,
+        ),
+        torch.device("cuda"),
+    ):
+        model = torch.nn.Module()
+        model.experts = FusedMoE(
+            num_experts=E,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            layer_id=0,
+            top_k=2,
+            params_dtype=torch.bfloat16,
+            quant_config=Mxfp4Config(is_checkpoint_mxfp4_serialized=True),
+            prefix="model.layers.0.mlp.experts",
+            with_bias=True,
+            gemm1_alpha=1.702,
+            gemm1_clamp_limit=7.0,
+        )
+        experts = model.experts
+        for name, value in weights.items():
+            param = getattr(experts, name)
+            param.data[tuple(slice(0, size) for size in value.shape)].copy_(value)
+        DefaultModelLoader.postprocess_weights(model, torch.device("cuda"))
+    return experts
+
+
+@pytest.mark.parametrize("use_humming", [False, True])
+def test_gpt_oss_hidden_pads_to_128_not_256(use_humming, monkeypatch, stated_tp_group):
+    """GPT-OSS hidden 2880 must pad to 2944 on SM90, not 3072.
+
+    CUTLASS needs K % 128 only. Padding FusedMoE's 256-rounded width stored
+    128 extra zero columns in every w13 and 128 extra rows in every w2, 2.6GB
+    on gpt-oss-120b. The outputs must be bitwise identical to the 3072-wide
+    layout, because the extra K columns only add zero products.
+    """
+    if use_humming and not HAS_CORRECTED_HUMMING_API:
+        pytest.skip("requires corrected per-expert Humming API")
+    import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass as fi_cutlass_mod
+    from sglang.srt.layers.quantization.mxfp4 import _UE8M0_ONE
+    from sglang.srt.runtime_context import get_context
+
+    monkeypatch.setattr(
+        fi_cutlass_mod, "use_symmetric_memory", lambda *a, **kw: nullcontext()
+    )
+    monkeypatch.setattr(fi_cutlass_mod, "is_allocation_symmetric", lambda: False)
+
+    E, hidden, inter, tokens = 4, 2880, 256, 33
+    w13, w2, w13_s, w2_s, w13_b, w2_b = _make_random_mxfp4(E, hidden, inter, seed=5)
+    weights = {
+        "w13_weight": w13,
+        "w13_weight_scale": w13_s,
+        "w13_weight_bias": w13_b,
+        "w2_weight": w2,
+        "w2_weight_scale": w2_s,
+        "w2_weight_bias": w2_b,
+    }
+    experts = _build_fused_moe_sm90(E, hidden, inter, weights, use_humming)
+    assert experts.quant_method._padded_hidden == 2944
+    assert experts.w2_weight_bias.shape == (E, 2944)
+
+    # The 3072-wide layout main used to build: buffers rounded to 256, tail
+    # bytes zero and tail scales left at the buffer's _UE8M0_ONE fill.
+    wide = 3072
+    w13_wide = torch.zeros(E, 2 * inter, wide // 2, dtype=torch.uint8, device="cuda")
+    w13_wide[:, :, : hidden // 2] = w13
+    w2_wide = torch.zeros(E, wide, inter // 2, dtype=torch.uint8, device="cuda")
+    w2_wide[:, :hidden] = w2
+    w13_s_wide = torch.full(
+        (E, 2 * inter, wide // GROUP_SIZE), _UE8M0_ONE, dtype=torch.uint8, device="cuda"
+    )
+    w13_s_wide[:, :, : hidden // GROUP_SIZE] = w13_s
+    w2_s_wide = torch.full(
+        (E, wide, inter // GROUP_SIZE), _UE8M0_ONE, dtype=torch.uint8, device="cuda"
+    )
+    w2_s_wide[:, :hidden] = w2_s
+    w2_b_wide = torch.zeros(E, wide, dtype=torch.bfloat16, device="cuda")
+    w2_b_wide[:, :hidden] = w2_b
+    ref_layer = _build_mock_layer(
+        E, wide, inter, w13_wide, w2_wide, w13_s_wide, w2_s_wide, w13_b, w2_b_wide
+    )
+    ref_method = _build_method(E, wide, inter, layer=ref_layer, use_humming=use_humming)
+    ref_method._unpadded_hidden = hidden
+    ref_method._process_weights_for_sm90_cutlass(ref_layer)
+    assert ref_method._padded_hidden == wide
+
+    x = torch.randn(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    topk_w, topk_i = _make_topk(tokens, E, 2)
+    with get_context().override_server_args():
+        out = experts.quant_method._apply_sm90_cutlass(
+            experts, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
+        ref = ref_method._apply_sm90_cutlass(
+            ref_layer, _MockDispatchOutput(x.clone(), topk_w, topk_i)
+        ).hidden_states
+    assert out.shape == (tokens, hidden)
+    assert torch.equal(out, ref)
+
+
 if __name__ == "__main__":
     import sys
 
