@@ -187,6 +187,7 @@ def _build_method(num_experts, hidden, inter, *, layer=None, use_humming=False):
     method.intermediate_size_per_partition = inter
     method._padded_hidden = _round_up(hidden, 128)
     method._padded_intermediate = _round_up(inter, 128)
+    method._unpadded_intermediate = inter
     method.use_flashinfer = True
     method.runner = _build_flashinfer_mxfp4_runner(num_experts, hidden, inter, layer)
     return method
@@ -333,6 +334,77 @@ def test_process_weights_matches_direct_interleave(num_experts, hidden, inter):
         layer.swiglu_limit,
         torch.full((num_experts,), 7.0, dtype=torch.float32, device="cuda"),
     )
+
+
+def _create_loaded_sm90_layer(num_experts, hidden, inter, ckpt, use_humming):
+    """Build an expert layer through ``create_weights`` and fill it the way
+    gpt_oss.py's loader does, a plain copy into the leading rows/columns."""
+    method = _build_method(num_experts, hidden, inter, use_humming=use_humming)
+    method.use_marlin = False
+    method.use_mega_moe = False
+    method.use_deep_gemm = False
+    method.use_aiter_moe = False
+    method.use_deepgemm_mxfp4_w4a16_valu = False
+    layer = torch.nn.Module()
+    layer.moe_runner_config = MoeRunnerConfig()
+    layer.num_local_experts = num_experts
+    layer.hidden_size = hidden
+    layer.intermediate_size_per_partition = inter
+    with torch.device("cuda"):
+        method.create_weights(
+            layer, num_experts, hidden, inter, torch.bfloat16, with_bias=True
+        )
+    names = (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale",
+        "w2_weight_scale",
+        "w13_weight_bias",
+        "w2_weight_bias",
+    )
+    for name, value in zip(names, ckpt):
+        loaded = tuple(slice(0, d) for d in value.shape)
+        getattr(layer, name).data[loaded].copy_(value)
+    return method, layer
+
+
+@pytest.mark.parametrize(
+    "use_humming",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not HAS_CORRECTED_HUMMING_API, reason="Humming API required"
+            ),
+        ),
+    ],
+)
+# gpt-oss's intermediate size at TP1, and one rank's whole-block slice at TP4.
+@pytest.mark.parametrize("inter", [2880, 736])
+def test_repack_reuses_load_buffers_gpt_oss_shapes(use_humming, inter):
+    """Each load buffer must be the size of the tensor that replaces it. A
+    buffer 2% smaller made the caching allocator strand 8GB across
+    gpt-oss-120b's 36 layers, which left no KV cache on one 80GB GPU. The
+    repacked tensors must equal those repacked from checkpoint-sized buffers."""
+    # FusedMoE rounds gpt-oss's hidden size 2880 up to 3072 before
+    # create_weights, so only the intermediate size needs CUTLASS padding.
+    E, hidden = 8, 3072
+    ckpt = _make_random_mxfp4(E, hidden, inter)
+
+    method, layer = _create_loaded_sm90_layer(E, hidden, inter, ckpt, use_humming)
+    load_bytes = {n: p.nbytes for n, p in layer.named_parameters()}
+    method._process_weights_for_sm90_cutlass(layer)
+    for name, nbytes in load_bytes.items():
+        assert getattr(layer, name).nbytes == nbytes, name
+
+    ref_layer = _build_mock_layer(E, hidden, inter, *ckpt)
+    ref_method = _build_method(E, hidden, inter, use_humming=use_humming)
+    ref_method._process_weights_for_sm90_cutlass(ref_layer)
+    repacked = [n for n, v in vars(ref_layer).items() if isinstance(v, torch.Tensor)]
+    assert "w13_weight" in repacked and "w2_weight_bias" in repacked
+    for name in repacked:
+        assert torch.equal(getattr(layer, name), getattr(ref_layer, name)), name
 
 
 @pytest.mark.parametrize(

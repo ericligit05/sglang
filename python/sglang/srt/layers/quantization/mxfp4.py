@@ -569,9 +569,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # tensor into the buffer's ``[:dim1, :dim2]`` slice. Padding each
             # half to 128 here would push the gate/up boundary, so HF's "up"
             # rows would land in the buffer's "gate" half and vice versa.
-            # So the buffer is padded only to the mxfp4 block (below) and the
-            # architecture-specific CUTLASS post-load processor rebuilds the
-            # 128-aligned buffer after the load completes.
+            # So the loaded rows stay together at the front of the buffer and
+            # the architecture-specific CUTLASS post-load processor rebuilds
+            # the 128-aligned halves after the load completes.
             self._padded_intermediate = round_up(intermediate_size_per_partition, 128)
             self._padded_hidden = round_up(hidden_size, 128)
             # `hidden_size` here may ALREADY be FusedMoE's rounded value (GPT-OSS
@@ -579,13 +579,21 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             # processor can exclude the never-written tail from Humming's
             # per-expert scale range.
             self._unpadded_hidden = getattr(layer, "hidden_size_unpadded", hidden_size)
-            # create_weights below aligns only to the mxfp4 block: gpt_oss.py
+            # The loaded region aligns only to the mxfp4 block: gpt_oss.py
             # shards by whole blocks, so a rank's slice can exceed
             # intermediate_size / tp (736 vs 720 at tp=4). The extra rows have zero
             # weights and bias and trail the interleaved pairs.
-            intermediate_size_per_partition_after_pad = round_up(
+            self._unpadded_intermediate = round_up(
                 intermediate_size_per_partition, mxfp4_block
             )
+            intermediate_size_per_partition_after_pad = self._unpadded_intermediate
+            if self._fi_kernel == "cutlass_sm90":
+                # SM90 allocates the load buffers at the repacked size, so each
+                # buffer freed by the post-load processor fits its replacement
+                # exactly. A buffer 2% smaller than its replacement strands
+                # most of its memory in the caching allocator, 8GB on
+                # gpt-oss-120b. The processor reads only the loaded region.
+                intermediate_size_per_partition_after_pad = self._padded_intermediate
         elif self.use_aiter_moe:
             # Expert intermediate is padded to 128 or 256. On K3 (TP8) the 256
             # default costs +33% mem (3072/8=384 -> 512). K3 FlyDSL MoE works with
@@ -1303,8 +1311,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         """
         sf_block_size = 32  # MXFP4 group size
 
-        # Sizes from the unpadded loaded buffers.
-        N_un = layer.w13_weight.shape[1] // 2  # intermediate (unpadded)
+        # create_weights sized the load buffers at N_pad so the repacked
+        # tensors below fit exactly in the memory the load buffers free. The
+        # loader fills only the first N_un rows (columns for w2), so read
+        # views of that region.
+        N_un = self._unpadded_intermediate
+        w13_loaded = layer.w13_weight.data[:, : 2 * N_un].view(torch.uint8)
+        w13_scale_loaded = layer.w13_weight_scale.data[:, : 2 * N_un]
+        w13_bias_loaded = layer.w13_weight_bias.data[:, : 2 * N_un]
+        w2_loaded = layer.w2_weight.data[..., : N_un // 2].view(torch.uint8)
+        w2_scale_loaded = layer.w2_weight_scale.data[..., : N_un // sf_block_size]
         K_un = (
             layer.w13_weight.shape[2] * 2
         )  # hidden (unpadded, *2 because packed 4-bit)
@@ -1384,11 +1400,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             ]
             return out
 
-        w13_padded = _stack_up_gate_w13(
-            layer.w13_weight.data.view(torch.uint8), K_pad // 2, K_un // 2
-        )
+        w13_padded = _stack_up_gate_w13(w13_loaded, K_pad // 2, K_un // 2)
         w13_scale_padded = _stack_up_gate_w13(
-            layer.w13_weight_scale.data,
+            w13_scale_loaded,
             K_pad // sf_block_size,
             K_un // sf_block_size,
             preserve_expert_range=self._use_sm90_humming,
@@ -1397,11 +1411,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         # Bias: same de-interleave on dim=-1.
         if _interleaved:
-            w13_bias_gate = layer.w13_weight_bias.data[:, 0::2]  # [E, N_un]
-            w13_bias_up = layer.w13_weight_bias.data[:, 1::2]  # [E, N_un]
+            w13_bias_gate = w13_bias_loaded[:, 0::2]  # [E, N_un]
+            w13_bias_up = w13_bias_loaded[:, 1::2]  # [E, N_un]
         else:
-            w13_bias_gate = layer.w13_weight_bias.data[:, :N_un]
-            w13_bias_up = layer.w13_weight_bias.data[:, N_un:]
+            w13_bias_gate = w13_bias_loaded[:, :N_un]
+            w13_bias_up = w13_bias_loaded[:, N_un:]
         w13_bias_padded = torch.zeros(E, 2 * N_pad, dtype=bias_dtype, device=device)
         w13_bias_padded[:, :N_un] = w13_bias_up
         w13_bias_padded[:, N_pad : N_pad + N_un] = w13_bias_gate
@@ -1432,11 +1446,9 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return out
 
         # ---- w2 (no halving, just pad to [E, K_pad, N_pad/2]) ----------------
-        w2_padded = _pad_w2_3d(
-            layer.w2_weight.data.view(torch.uint8), N_pad // 2, N_un // 2
-        )
+        w2_padded = _pad_w2_3d(w2_loaded, N_pad // 2, N_un // 2)
         w2_scale_padded = _pad_w2_3d(
-            layer.w2_weight_scale.data,
+            w2_scale_loaded,
             N_pad // sf_block_size,
             N_un // sf_block_size,
             preserve_expert_range=self._use_sm90_humming,
@@ -1470,15 +1482,22 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 preprocess_moe_weights_for_sm90_mixed_gemm_humming,
             )
 
-            w13_il, w13_scale_il, w13_residual = (
-                preprocess_moe_weights_for_sm90_mixed_gemm_humming(
-                    w13_padded, w13_scale_padded
-                )
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_cutlass_moe import (
+                _preprocess_humming_in_expert_chunks,
             )
-            w2_il, w2_scale_il, w2_residual = (
-                preprocess_moe_weights_for_sm90_mixed_gemm_humming(
-                    w2_padded, w2_scale_padded
-                )
+
+            # Whole-tensor Humming preprocessing expands every weight to int64,
+            # 17GB for one gpt-oss-120b layer. Each expert is preprocessed on
+            # its own, so chunking by expert gives the same bytes.
+            w13_il, w13_scale_il, w13_residual = _preprocess_humming_in_expert_chunks(
+                w13_padded,
+                w13_scale_padded,
+                preprocess_moe_weights_for_sm90_mixed_gemm_humming,
+            )
+            w2_il, w2_scale_il, w2_residual = _preprocess_humming_in_expert_chunks(
+                w2_padded,
+                w2_scale_padded,
+                preprocess_moe_weights_for_sm90_mixed_gemm_humming,
             )
             # Humming keeps the FP4->FP8 exponent-bias compensation in the
             # epilogue. FlashInfer #4431 consumes these in local expert order.
