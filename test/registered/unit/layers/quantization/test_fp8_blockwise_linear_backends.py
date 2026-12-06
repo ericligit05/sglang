@@ -632,6 +632,43 @@ class TestSm90Block32Linear(_LinearBackendCheck):
             torch.testing.assert_close(plain, quantized, rtol=0, atol=0)
 
 
+@unittest.skipUnless(get_device_sm() == 90, "SM90 DeepGEMM activation-scale layout")
+class TestSm90DeepGemmWideScaleRows(_LinearBackendCheck):
+    """At M <= 4 the SM90 DeepGEMM path lays out 8-float activation-scale rows."""
+
+    def test_scale_rows_and_outputs(self):
+        torch.manual_seed(7)
+        seen = []
+        matmul = fp8_utils.w8a8_block_fp8_matmul_deepgemm
+
+        def spy(q_input, weight, x_scale, *args, **kwargs):
+            seen.append(tuple(x_scale.stride()))
+            return matmul(q_input, weight, x_scale, *args, **kwargs)
+
+        with mock.patch.object(
+            fp8_utils, "FP8_GEMM_RUNNER_BACKEND", Fp8GemmRunnerBackend.DEEP_GEMM
+        ):
+            layer, w_dequant = TestFp8BlockwiseLinearBackends._build_layer(4096, 7168)
+            layer.quant_method.process_weights_after_loading(layer)
+            for m in (1, 2, 3, 4, 5, 8):
+                with self.subTest(m=m):
+                    x = torch.randn((m, 7168), device="cuda", dtype=torch.bfloat16) / 10
+                    seen.clear()
+                    with mock.patch.object(
+                        fp8_utils, "w8a8_block_fp8_matmul_deepgemm", spy
+                    ):
+                        out, _ = layer(x)
+                    self.assertEqual(seen, [(1, 8 if m <= 4 else (m + 3) // 4 * 4)])
+                    with mock.patch.object(
+                        fp8_utils, "_sm90_deepgemm_wide_scale_rows", return_value=None
+                    ):
+                        narrow, _ = layer(x)
+                    torch.testing.assert_close(out, narrow, rtol=0, atol=0)
+                    assert_output_close(
+                        self, out, x.float() @ w_dequant.T, rtol=5e-2, atol=1e-1
+                    )
+
+
 @unittest.skipUnless(
     "flashinfer_cutedsl" in _block32_backends(),
     "block-fp8-as-MXFP8 prefill tuning needs the FlashInfer CuTe-DSL kernel",

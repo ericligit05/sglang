@@ -2085,6 +2085,7 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
             column_major_scales=True,
             scale_tma_aligned=True,
             scale_ue8m0=deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0,
+            output_s=_sm90_deepgemm_wide_scale_rows(input_2d, block_size[1]),
         )
     elif _is_sail:
         # SAIL DeepGEMM needs a column-major LHS scale; producing that layout
@@ -2116,6 +2117,29 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     if direct:
         return output
     return _finish(result.to(dtype=output_dtype).view(*output_shape))
+
+
+def _sm90_deepgemm_wide_scale_rows(
+    input_2d: torch.Tensor, group_size: int
+) -> Optional[torch.Tensor]:
+    """Column-major fp32 activation scales with 8-float rows for SM90 DeepGEMM at M <= 4.
+
+    DeepGEMM's TMA loads 16-byte scale rows (the TMA-aligned width at M <= 4) much
+    more slowly than 32-byte ones, and it takes caller-laid rows of 8 floats as they
+    are. Rows past M are never stored by the GEMM, so they stay uninitialized.
+    """
+    m = input_2d.shape[0]
+    if (
+        not get_platform().is_sm90
+        or deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        or not 0 < m <= 4
+    ):
+        return None
+    return torch.empty(
+        (input_2d.shape[1] // group_size, 8),
+        device=input_2d.device,
+        dtype=torch.float32,
+    ).t()[:m]
 
 
 def _unpack_ue8m0_scale_for_triton(
