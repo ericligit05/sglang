@@ -59,16 +59,13 @@ def _gpu(
     tp_size=1,
     pp_size=1,
     deterministic=False,
-    lora_target_modules=None,
-    lora_paths=None,
-    uno_lora_path=None,
+    lora=False,
+    uno=False,
 ):
     """A worker on a GPU of ``capability`` with the given GEMM, MoE runner and
     all-to-all backends. The ModelOpt methods are replaced by mocks, so a test
-    sees which class the config picked without building it. LoRA is on when
-    ``lora_target_modules`` or ``lora_paths`` is given, and UNO speculative
-    decoding when ``uno_lora_path`` is."""
-    modelopt_quant._lora_target_names.cache_clear()
+    sees which class the config picked without building it. ``lora`` turns
+    on --enable-lora and ``uno`` UNO speculative decoding."""
     exec_flags = SimpleNamespace(
         kernel=SimpleNamespace(fp4_gemm_runner_backend=fp4_gemm),
         moe=SimpleNamespace(
@@ -93,19 +90,12 @@ def _gpu(
         mock.patch.object(
             modelopt_quant,
             "get_lora",
-            return_value=SimpleNamespace(
-                enable_lora=lora_target_modules is not None or bool(lora_paths),
-                lora_target_modules=lora_target_modules,
-                lora_paths=lora_paths,
-            ),
+            return_value=SimpleNamespace(enable_lora=lora),
         ),
         mock.patch.object(
             modelopt_quant,
             "get_spec",
-            return_value=SimpleNamespace(
-                speculative_algorithm="UNO" if uno_lora_path else None,
-                uno_lora_path=uno_lora_path,
-            ),
+            return_value=SimpleNamespace(speculative_algorithm="UNO" if uno else None),
         ),
         mock.patch.object(modelopt_quant, "get_moe_runner_backend", return_value=moe),
         mock.patch.object(
@@ -297,161 +287,36 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
         self.assertIs(linear, modelopt.linear.return_value)
         self.assertIs(moe, modelopt.moe.return_value)
 
-    def test_lora_wrapped_linear_layers_keep_the_modelopt_methods(self):
-        """LoRA over Humming's linear layers is unmeasured, so the linear
-        layers LoRAManager wraps keep ModelOpt. Linear layers its targets leave
-        unwrapped stay on Humming."""
-        cases = (
-            ({"q_proj", "o_proj"}, "model.layers.0.self_attn.qkv_proj", True),
-            ({"q_proj", "o_proj"}, "model.layers.0.self_attn.o_proj", True),
-            ({"q_proj", "o_proj"}, "model.layers.0.mlp.gate_up_proj", False),
-            ({"q_proj", "o_proj"}, "model.layers.0.mlp.down_proj", False),
-            ({"gate_proj", "up_proj"}, "model.layers.0.mlp.gate_up_proj", True),
-            ({"gate_proj", "up_proj"}, "model.layers.0.mlp.down_proj", False),
-            ({"gate_up_proj", "down_proj"}, "model.layers.0.self_attn.o_proj", False),
-            ({"gate_up_proj", "down_proj"}, "model.layers.0.mlp.down_proj", True),
-            ({"mlp.down_proj"}, "model.layers.0.mlp.down_proj", True),
-            ({"all"}, "model.layers.0.self_attn.o_proj", True),
-            ({"q_proj", "o_proj"}, "", True),
+    def test_lora_keeps_the_modelopt_methods(self):
+        """FusedMoEWithLoRA needs the ModelOpt MoE method's Marlin quant info,
+        and LoRA over Humming's linear layers is unmeasured, so under
+        --enable-lora or UNO's draft adapter every layer keeps ModelOpt,
+        whatever the adapter targets."""
+        prefixes = (
+            "model.layers.0.self_attn.qkv_proj",
+            "model.layers.0.self_attn.o_proj",
+            "model.layers.0.mlp.gate_up_proj",
+            "model.layers.0.mlp.down_proj",
         )
-        for targets, prefix, wrapped in cases:
+        for flags in (dict(lora=True), dict(uno=True)):
             for is_w4a16 in (False, True):
                 with (
-                    self.subTest(
-                        targets=sorted(targets), prefix=prefix, w4a16=is_w4a16
-                    ),
-                    _gpu(lora_target_modules=targets) as modelopt,
+                    self.subTest(**flags, w4a16=is_w4a16),
+                    _gpu(**flags) as modelopt,
                 ):
                     config = _fp4_config(is_w4a16)
-                    linear = config.get_quant_method(_linear(), prefix)
                     dense = modelopt.linear_a16 if is_w4a16 else modelopt.linear
-                    if wrapped:
+                    for prefix in prefixes:
+                        linear = config.get_quant_method(_linear(), prefix)
                         self.assertIs(linear, dense.return_value)
-                    else:
-                        self.assertIsInstance(linear, HummingLinearMethod)
-
-    def test_lora_on_the_experts_keeps_the_modelopt_moe_method(self):
-        """FusedMoEWithLoRA wraps the experts when the targets hold both
-        gate_up_proj and down_proj, or all, or name the experts layer, and reads the ModelOpt method's
-        Marlin quant info, so those experts keep ModelOpt. Targets that leave
-        the experts unwrapped keep them on Humming."""
-        cases = (
-            ({"q_proj", "o_proj"}, False),
-            ({"q_proj", "k_proj", "v_proj", "o_proj"}, False),
-            ({"gate_up_proj"}, False),
-            ({"down_proj"}, False),
-            ({"gate_proj", "up_proj", "down_proj"}, True),
-            ({"gate_up_proj", "down_proj"}, True),
-            ({"q_proj", "gate_up_proj", "down_proj"}, True),
-            ({"experts"}, True),
-            ({"mlp.experts"}, True),
-            ({"all"}, True),
-        )
-        for targets, wrapped in cases:
-            for is_w4a16 in (False, True):
-                with (
-                    self.subTest(targets=sorted(targets), w4a16=is_w4a16),
-                    _gpu(lora_target_modules=targets) as modelopt,
-                ):
-                    config = _fp4_config(is_w4a16)
                     moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
-                    if wrapped:
-                        self.assertIs(moe, modelopt.moe.return_value)
-                    else:
-                        self.assertIsInstance(moe, HummingMoEMethod)
-
-    def test_lora_adapter_targets_decide_the_moe_method(self):
-        """Without --lora-target-modules, the adapters' own targets decide, as
-        the LoRA manager unions them. all-linear covers the experts."""
-        configs = {
-            "/a/attn": {"target_modules": ["q_proj", "o_proj"]},
-            "/a/experts": {"target_modules": ["gate_proj", "up_proj", "down_proj"]},
-            "/a/all": {"target_modules": "all-linear"},
-        }
-        cases = (
-            (["/a/attn"], False),
-            (["attn=/a/attn"], False),
-            ([{"lora_name": "attn", "lora_path": "/a/attn"}], False),
-            (["/a/experts"], True),
-            (["/a/attn", "/a/experts"], True),
-            (["/a/all"], True),
-        )
-        for paths, wrapped in cases:
-            with (
-                self.subTest(paths=str(paths)),
-                mock.patch(
-                    "sglang.srt.lora.lora_config.load_adapter_config",
-                    side_effect=configs.__getitem__,
-                ),
-                _gpu(lora_paths=paths) as modelopt,
-            ):
-                moe = _fp4_config().get_quant_method(
-                    _moe(), "model.layers.0.mlp.experts"
-                )
-                if wrapped:
                     self.assertIs(moe, modelopt.moe.return_value)
-                else:
-                    self.assertIsInstance(moe, HummingMoEMethod)
-
-    def test_uno_draft_adapter_counts_as_lora(self):
-        """UNO wraps the target model's layers with its draft adapter through
-        its own LoRAManager, without --enable-lora: the layers that adapter
-        targets keep ModelOpt, and the rest stay on Humming."""
-        configs = {
-            "/u/attn": {"target_modules": ["q_proj", "o_proj"]},
-            "/u/experts": {"target_modules": ["gate_proj", "up_proj", "down_proj"]},
-        }
-        for path, wrapped in (("/u/attn", False), ("/u/experts", True)):
-            with (
-                self.subTest(path=path),
-                mock.patch(
-                    "sglang.srt.lora.lora_config.load_adapter_config",
-                    side_effect=configs.__getitem__,
-                ),
-                _gpu(uno_lora_path=path) as modelopt,
-            ):
-                config = _fp4_config()
-                o_proj = config.get_quant_method(
-                    _linear(), "model.layers.0.self_attn.o_proj"
-                )
-                down_proj = config.get_quant_method(
-                    _linear(), "model.layers.0.mlp.down_proj"
-                )
-                moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
-                if wrapped:
-                    self.assertIsInstance(o_proj, HummingLinearMethod)
-                    self.assertIs(down_proj, modelopt.linear.return_value)
-                else:
-                    self.assertIs(o_proj, modelopt.linear.return_value)
-                    self.assertIsInstance(down_proj, HummingLinearMethod)
-                if wrapped:
-                    self.assertIs(moe, modelopt.moe.return_value)
-                else:
-                    self.assertIsInstance(moe, HummingMoEMethod)
-
-    def test_unreadable_targets_or_prefix_keep_the_modelopt_moe_method(self):
-        """Targets LoRAManager refuses (a PEFT regex string) and an experts
-        layer without a prefix to match keep ModelOpt, so a wrap is never
-        missed and LoRAManager still reports its own error."""
-        with (
-            mock.patch(
-                "sglang.srt.lora.lora_config.load_adapter_config",
-                return_value={"target_modules": r".*\.(q|o)_proj"},
-            ),
-            _gpu(lora_paths=["/a/regex"]) as modelopt,
-        ):
-            moe = _fp4_config().get_quant_method(_moe(), "model.layers.0.mlp.experts")
-            self.assertIs(moe, modelopt.moe.return_value)
-        with _gpu(lora_target_modules={"q_proj", "o_proj"}) as modelopt:
-            moe = _fp4_config().get_quant_method(_moe(), "")
-            self.assertIs(moe, modelopt.moe.return_value)
 
     def test_selection_matrix(self):
         """Every combination of GPU, layout, LoRA, deterministic mode and
         backend flags, for each config that routes NVFP4 layers here. Humming
         runs exactly where one SM90 GPU serves the model with auto backends
-        and without deterministic inference, each layer only while no LoRA
-        target covers it."""
+        and without deterministic inference or LoRA."""
         layers = (
             (
                 "nvfp4",
@@ -477,26 +342,20 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
             ((9, 0), (8, 0), (10, 0)),
             (1, 2),
             (1, 2),
-            (None, "attention", "experts"),
+            (False, True),
             (False, True),
             ("none", "deepep"),
             ("auto", "marlin"),
             (MoeRunnerBackend.AUTO, MoeRunnerBackend.MARLIN),
         ):
-            on = capability == (9, 0) and tp == 1 and pp == 1 and not det
-            linear_on = on and fp4 == "auto" and lora != "experts"
-            expect_moe = (
-                on and moe_backend.is_auto() and a2a == "none" and lora != "experts"
-            )
+            on = capability == (9, 0) and tp == 1 and pp == 1 and not det and not lora
+            expect_linear = on and fp4 == "auto"
+            expect_moe = on and moe_backend.is_auto() and a2a == "none"
             flags = dict(
                 capability=capability,
                 tp_size=tp,
                 pp_size=pp,
-                lora_target_modules={
-                    None: None,
-                    "attention": {"q_proj", "o_proj"},
-                    "experts": {"all"},
-                }[lora],
+                lora=lora,
                 deterministic=det,
                 a2a=a2a,
                 fp4_gemm=fp4,
@@ -512,10 +371,6 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
                         )
                     self.assertEqual(isinstance(moe, HummingMoEMethod), expect_moe)
                     if linear_prefix:
-                        # The attention adapter wraps o_proj but not down_proj.
-                        expect_linear = linear_on and not (
-                            lora == "attention" and linear_prefix.endswith("o_proj")
-                        )
                         self.assertEqual(
                             isinstance(linear, HummingLinearMethod), expect_linear
                         )
