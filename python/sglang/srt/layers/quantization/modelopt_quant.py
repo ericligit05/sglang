@@ -71,6 +71,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import alias_or_bind_derived_param, copy_or_rebind_param
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import (
+    get_context,
     get_exec,
     get_lora,
     get_parallel,
@@ -2542,6 +2543,12 @@ def _sm90_humming_method(
     if (
         not is_cuda()
         or _worker_device_capability() != (9, 0)
+        # Layers built without published server config, as in unit tests and
+        # standalone use, keep ModelOpt's methods, as fp8_utils reads that case.
+        or not all(
+            get_context().is_config_namespace_published(name)
+            for name in ("parallel", "exec", "lora", "spec")
+        )
         # Measured on one GPU only. Under TP, Humming pads sharded experts and
         # replicated heads need bitwise-identical output across ranks.
         or get_parallel().tp_size != 1

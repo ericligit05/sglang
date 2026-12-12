@@ -61,11 +61,13 @@ def _gpu(
     deterministic=False,
     lora=False,
     uno=False,
+    published=True,
 ):
     """A worker on a GPU of ``capability`` with the given GEMM, MoE runner and
     all-to-all backends. The ModelOpt methods are replaced by mocks, so a test
     sees which class the config picked without building it. ``lora`` turns
-    on --enable-lora and ``uno`` UNO speculative decoding."""
+    on --enable-lora, ``uno`` UNO speculative decoding, and ``published``
+    False builds the layer without published server config."""
     exec_flags = SimpleNamespace(
         kernel=SimpleNamespace(fp4_gemm_runner_backend=fp4_gemm),
         moe=SimpleNamespace(
@@ -80,6 +82,13 @@ def _gpu(
         ),
         mock.patch.object(
             modelopt_quant.torch.cuda, "get_device_capability", return_value=capability
+        ),
+        mock.patch.object(
+            modelopt_quant,
+            "get_context",
+            return_value=SimpleNamespace(
+                is_config_namespace_published=lambda name: published
+            ),
         ),
         mock.patch.object(modelopt_quant, "get_exec", return_value=exec_flags),
         mock.patch.object(
@@ -383,6 +392,16 @@ class TestModelOptNvFp4Sm90Humming(CustomTestCase):
                 moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
                 self.assertIs(linear, modelopt.linear.return_value)
                 self.assertIs(moe, modelopt.moe.return_value)
+
+    def test_unpublished_server_config_keeps_the_modelopt_methods(self):
+        """Layers built without published server config, as in unit tests such
+        as test_modelopt_loader.py and standalone use, keep ModelOpt."""
+        with _gpu(published=False) as modelopt:
+            config = _fp4_config()
+            linear = config.get_quant_method(_linear(), "model.layers.0.mlp")
+            moe = config.get_quant_method(_moe(), "model.layers.0.mlp.experts")
+        self.assertIs(linear, modelopt.linear.return_value)
+        self.assertIs(moe, modelopt.moe.return_value)
 
     def test_excluded_layers_stay_unquantized(self):
         with _gpu():
